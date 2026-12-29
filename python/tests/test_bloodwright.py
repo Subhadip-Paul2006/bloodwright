@@ -161,6 +161,36 @@ class LauncherTests(unittest.TestCase):
             PLAYWRIGHT_DISABLED + ",WebUIOmniboxAimPopup,Translate",
         ])
 
+    def test_feature_overrides_in_direct_and_pipe_launches(self):
+        def features(flags):
+            return [flag for flag in flags if flag.startswith(("--enable-features=", "--disable-features="))]
+
+        defaults = launch_args("chromium", "/tmp/profile")
+        enabled, disabled = features(defaults)
+        cases = [
+            (["--disable-features=CDPScreenshotNewSurface"],
+             enabled.replace("CDPScreenshotNewSurface,", ""), disabled + ",CDPScreenshotNewSurface"),
+            (["--enable-features=MediaRouter"],
+             enabled + ",MediaRouter", disabled.replace(",MediaRouter,", ",")),
+            (["--enable-features=Foo", "--disable-features=Foo"], enabled, disabled + ",Foo"),
+            (["--disable-features=Foo", "--enable-features=Foo"], enabled + ",Foo", disabled),
+            (["--enable-features=Foo,Bar,Bar", "--disable-features=Foo<Trial,Baz",
+              "--enable-features=Baz:a/1,Bar<Study:b/2", "--disable-features=Foo:c/3"],
+             enabled + ",Bar<Study:b/2,Baz:a/1", disabled + ",Foo:c/3"),
+            (["--enable-features=Foo,Bar", "--disable-features=Foo", "--enable-features=Foo<Trial"],
+             enabled + ",Foo<Trial,Bar", disabled),
+            (["--enable-features=", "--disable-features=,,"], enabled, disabled),
+        ]
+        for switches, want_enabled, want_disabled in cases:
+            with self.subTest(switches=switches):
+                args = ["--first", *switches, "--last"]
+                direct = launch_args("chromium", "/tmp/profile", args=args)
+                pipe = pipe_launch_options("/fixture/chrome", args=args)
+                for flags in (direct, pipe["args"]):
+                    self.assertEqual(features(flags), [want_enabled, want_disabled])
+                    self.assertEqual(flags[-2:], ["--first", "--last"])
+                self.assertTrue(pipe["chromium_sandbox"])
+
     def test_pipe_launch_leaves_transport_profile_and_headless_to_playwright(self):
         options = pipe_launch_options("/usr/bin/chrome", env={"A": "1"}, timeout=5000)
         self.assertFalse([flag for flag in options["args"]
