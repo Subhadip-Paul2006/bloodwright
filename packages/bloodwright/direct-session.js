@@ -323,6 +323,7 @@ export class DirectPage extends EventEmitter {
 
   mainFrame() { return this.#frame; }
   isClosed() { return this.#lifetime.signal.aborted; }
+  get closedSignal() { return this.#lifetime.signal; }
   dispose() {
     this.#childSessions.clear();
     this.#lifetime.abort(new Error('Tab is closed'));
