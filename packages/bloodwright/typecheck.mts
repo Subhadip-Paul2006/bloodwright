@@ -37,6 +37,23 @@ export async function checkSession(daemonDir: string, url: string): Promise<Sess
   const batch = await manager.batch('default', {
     steps: [{ action: 'wait', target: 10 }, { action: 'click', target: 'button', force: true }, { action: 'reload' }], snapshot: 'diff',
   });
+  const recovery = await manager.batch(undefined, {
+    recovery: true, stopOnError: false,
+    steps: [{ action: 'click', target: 'button', readiness: {
+      read: ({ workflowId, stepIndex }) => workflowId.length > 0 && stepIndex === 0, maxAttempts: 2, timeoutMs: 100,
+    } }],
+  });
+  for (const outcome of recovery.outcomes) {
+    switch (outcome.outcome) {
+      case 'completed': break;
+      case 'pre-dispatch': String(outcome.reason); break;
+      case 'unknown': {
+        const reason: 'reconciliation-required' = outcome.reason;
+        break;
+      }
+      default: outcome satisfies never;
+    }
+  }
   await manager.closeAll();
   const initial = formatAriaTree([], { maxNodes: 20 }).lines;
   diffSnapshots(initial, snapshot.text.split('\n'));

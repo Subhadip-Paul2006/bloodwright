@@ -103,6 +103,7 @@
     "dom-snapshot.js",
     "snapshot.js",
     "snapshot.d.ts",
+    "batch-recovery.js",
     "session.js",
     "session.d.ts",
     "run-trace.js",

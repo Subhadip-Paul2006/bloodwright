@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runRecoveryBatch } from './batch-recovery.js';
 import { attachDevTools } from './devtools.js';
 import { launchDirectSession } from './direct-session.js';
 import { launchTrackedChromium, withBloodwright } from './launch.js';
@@ -417,6 +418,10 @@ export class SessionManager {
   }
 
   #traceEvent(trace, action, input, startedAt, timestamp, before, after, result, error, steps) {
+    // An abort reason is caller-controlled. Return it to the caller, never copy it into recovery traces.
+    if (action === 'batch' && input.recovery === true && error !== undefined) {
+      error = new Error('Recovery batch interrupted');
+    }
     const snapshot = result?.snapshot ?? (action === 'snapshot' ? result : undefined);
     const previous = before.snapshot;
     const current = after.snapshot;
@@ -622,6 +627,7 @@ export class SessionManager {
       current.capturing = true;
       await current.devtools(page);
     }
+    tracking.checkActive?.();
     if (this.#driver !== 'direct') tracking.onDispatch();
     await page.goto(url, { timeout, ...tracking });
     return { session, ...await current.info(page) };
@@ -719,9 +725,14 @@ export class SessionManager {
     const tracking = {
       onDispatch: () => {
         signal?.throwIfAborted();
+        if (tracker.recovery && queue.closed) throw new Error('Session closed');
         tracker.dispatched = true;
       },
       onRejected: () => { tracker.dispatched = false; },
+    };
+    if (tracker.recovery) tracking.checkActive = () => {
+      signal?.throwIfAborted();
+      if (queue.closed) throw new Error('Session closed');
     };
     try {
       validateAction(action, params);
@@ -740,6 +751,8 @@ export class SessionManager {
   async #pageAction(session, current, page, action, { target, timeout, value, text, key, force }, signal, tracking) {
     const options = { timeout, ...tracking };
     const dispatch = operation => {
+      // Resolving a reference can yield to close() before the element method runs.
+      tracking.checkActive?.();
       // Playwright does not expose its dispatch boundary; never assume an error after delegation is safe to retry.
       if (this.#driver !== 'direct') tracking.onDispatch();
       return operation();
@@ -786,10 +799,47 @@ export class SessionManager {
   batch(session = 'default', { steps, snapshot, stopOnError = true, timeout, ...options } = {}, signal) {
     const progress = {};
     const changes = [];
-    return this.#runTraced(session, 'batch', { steps, snapshot, stopOnError, timeout, ...options }, async queue => {
+    const recovery = options.recovery === true;
+    const input = recovery ? { recovery } : { steps, snapshot, stopOnError, timeout, ...options };
+    return this.#runTraced(session, 'batch', input, async queue => {
       if (!Array.isArray(steps)) throw new Error('Batch steps must be an array');
       const trace = this.#runTraces.get(session);
       const urlBefore = progress.urlBefore = this.#sessions.get(session)?.page()?.url();
+      if (recovery) {
+        let observation;
+        try {
+          observation = this.#observation(session, snapshot, options);
+        } catch {
+          throw new Error('Invalid batch observation options');
+        }
+        const result = await runRecoveryBatch({
+          steps, stopOnError, signal, queue,
+          validate(action, step) {
+            validateAction(action, step);
+            if (snapshotMode(step.snapshot)) snapshotOptions(step);
+          },
+          available: step => step.action === 'open' || Boolean(this.#sessions.get(session)?.page()),
+          dispatch: async step => {
+            const tracker = progress.step = { recovery: true };
+            try {
+              const value = await this.#action(session, queue, step.action, { timeout, ...step }, signal, tracker);
+              // Keep page results, but omit raw target, URL and error evidence from recovery metadata.
+              value.outcome = successOutcome(step.action, {}, { dispatched: tracker.dispatched });
+              return value;
+            } finally {
+              progress.dispatched ||= tracker.dispatched;
+            }
+          },
+          observe: observation && (() => this.#observe(session, observation, signal)),
+        });
+        const failure = result.outcomes.findLast(entry => entry.outcome !== 'completed');
+        const dispatched = Boolean(progress.dispatched);
+        const outcome = failure ? actionError('batch', {}, failure.reason, { dispatched }).outcome
+          : successOutcome('batch', {}, { dispatched });
+        if (failure?.outcome === 'unknown') outcome.status = 'uncertain';
+        if (result.stepsCompleted || outcome.status === 'uncertain') outcome.retrySafe = false;
+        return { ...result, outcome };
+      }
       const observation = this.#observation(session, snapshot, options);
       const results = [];
       let stepsCompleted = 0;
@@ -826,8 +876,10 @@ export class SessionManager {
         : actionError('batch', {}, firstError, progress).outcome;
       const result = { stepsCompleted, results, outcome };
       return observation ? { ...result, ...await this.#observe(session, observation, signal) } : result;
-    }, signal, false, cause =>
-      actionError('batch', {}, cause, { ...progress, dispatched: progress.dispatched || progress.step?.dispatched }), changes);
+    }, signal, false, cause => {
+      if (recovery && signal?.aborted) return signal.reason;
+      return actionError('batch', {}, cause, { ...progress, dispatched: progress.dispatched || progress.step?.dispatched });
+    }, changes);
   }
 
   text({ session = 'default', target = 'body', timeout, signal } = {}) {

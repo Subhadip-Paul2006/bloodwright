@@ -102,6 +102,7 @@ export type BatchStep =
   | Step<'wait', WaitOptions>;
 
 export interface BatchOptions extends FusedSnapshotOptions {
+  recovery?: false;
   steps: readonly BatchStep[];
   stopOnError?: boolean;
   timeout?: number;
@@ -123,6 +124,31 @@ interface BatchSuccess extends ActionResult {
 
 export type BatchResult = BatchSuccess & (BatchError | { error?: never });
 
+/** Only return false for a known incomplete, side-effect-free local read. Never issue browser commands here. */
+export interface BatchReadiness {
+  read(identity: Readonly<{ workflowId: string; stepIndex: number }>): boolean;
+  /** Includes the first read. Both limits must be positive safe integers. */
+  maxAttempts: number;
+  timeoutMs: number;
+}
+
+export interface RecoveryBatchOptions extends Omit<BatchOptions, 'steps' | 'recovery'> {
+  recovery: true;
+  steps: readonly (BatchStep & { readiness?: BatchReadiness })[];
+}
+
+export type BatchOutcome = { stepIndex: number } & (
+  | { outcome: 'completed' }
+  | { outcome: 'pre-dispatch'; reason: 'invalid-step' | 'attempt-limit' | 'deadline' | 'session-closed' | 'unavailable' }
+  | { outcome: 'unknown'; reason: 'reconciliation-required' }
+);
+
+/** Results contain completed steps in order. Completion acknowledges the action, not an external commit. */
+export interface RecoveryBatchResult extends BatchSuccess {
+  outcomes: BatchOutcome[];
+  results: (ActionResult & Partial<SessionPage> & Partial<Observation> & Partial<SelectResult>)[];
+}
+
 export interface RunTraceSummary {
   totalEvents: number;
   actions: number;
@@ -143,6 +169,7 @@ export class SessionManager {
   press: Mutation<PressOptions>;
   hover: Mutation<TargetOptions>;
   select: Mutation<FillOptions, SelectResult, SelectResult & Observation>;
+  batch(session: string | undefined, options: RecoveryBatchOptions, signal?: AbortSignal): Promise<RecoveryBatchResult>;
   batch(session: string | undefined, options: BatchOptions, signal?: AbortSignal): Promise<BatchResult>;
   text(options?: TimedOptions & { target?: string }): Promise<{ text: string }>;
   eval(options: SessionOptions & { expression: string }): Promise<{ value: unknown }>;
