@@ -114,6 +114,7 @@
     "snapshot.js",
     "snapshot.d.ts",
     "batch-recovery.js",
+    "batch-checkpoint.js",
     "session.js",
     "session.d.ts",
     "run-trace.js",
