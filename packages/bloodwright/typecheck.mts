@@ -75,6 +75,18 @@ export async function checkSession(daemonDir: string, url: string): Promise<Sess
       default: outcome satisfies never;
     }
   }
+  const checkpoint = Object.freeze({ verify: 'stepIndex === 1 && !!document.querySelector("form")' });
+  const steps = Object.freeze([
+    Object.freeze({ action: 'fill' as const, target: 'input', value: 'synthetic' }),
+    Object.freeze({ action: 'click' as const, target: 'button', readiness: Object.freeze({
+      read: () => false, maxAttempts: 3, timeoutMs: 1000,
+    }) }),
+  ]);
+  const paused = await manager.batch(undefined, { recovery: true, steps, checkpoint });
+  if (paused.checkpoint) {
+    const resumed = await manager.batch(undefined, { recovery: true, steps, checkpoint, resume: paused.checkpoint.handle });
+    const index: number | undefined = resumed.results[0]?.stepIndex;
+  }
   await manager.closeAll();
   const initial = formatAriaTree([], { maxNodes: 20 }).lines;
   diffSnapshots(initial, snapshot.text.split('\n'));
