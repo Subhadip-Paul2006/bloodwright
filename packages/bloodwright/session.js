@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runRecoveryBatch } from './batch-recovery.js';
+import { CheckpointStore, checkpointOptions, checkpointResult, invalidCheckpoint, newCheckpoint, retainCheckpoint } from './batch-checkpoint.js';
 import { attachDevTools } from './devtools.js';
 import { launchDirectSession } from './direct-session.js';
 import { launchTrackedChromium, withBloodwright } from './launch.js';
@@ -325,6 +326,8 @@ class BrowserSession {
 }
 
 export class SessionManager {
+  #checkpoints;
+  #checkpointMaxEntries;
   #sessions = new Map();
   #runTraces = new Map();
   #operations = new Map();
@@ -335,7 +338,13 @@ export class SessionManager {
   #driver;
   #standby;
 
-  constructor({ profileDir, maxTabs, idleTimeoutMs, driver = process.env.BLOODWRIGHT_DRIVER || 'direct' } = {}) {
+  constructor({ profileDir, maxTabs, idleTimeoutMs, checkpointMaxEntries, driver = process.env.BLOODWRIGHT_DRIVER || 'direct' } = {}) {
+    if (checkpointMaxEntries !== undefined) {
+      if (!Number.isSafeInteger(checkpointMaxEntries) || checkpointMaxEntries < 1 || checkpointMaxEntries > 32) {
+        throw new Error('invalid-checkpoint-options');
+      }
+      this.#checkpointMaxEntries = checkpointMaxEntries;
+    }
     if (!drivers.includes(driver)) throw new Error('Driver must be direct or playwright');
     this.#driver = driver;
     this.#profileDir = profileDir;
@@ -365,6 +374,7 @@ export class SessionManager {
   #retire(name) {
     const current = this.#sessions.get(name);
     if (current) {
+      this.#checkpoints?.invalidate(current.lifetime.signal);
       this.#sessions.delete(name);
       clearTimeout(current.idle);
       current.lifetime.abort();
@@ -372,7 +382,7 @@ export class SessionManager {
     }
   }
 
-  #run(name, operation, signal, cooperative = false) {
+  #run(name, operation, signal, cooperative = false, checkpoint = false) {
     if (signal?.aborted) return Promise.reject(signal.reason);
     let queue = this.#operations.get(name);
     if (!queue) {
@@ -385,6 +395,13 @@ export class SessionManager {
     const result = previous.then(async () => {
       signal?.throwIfAborted();
       if (queue.closed) throw new Error('Session closed: ' + name);
+      if (!checkpoint && this.#checkpoints) {
+        const current = this.#sessions.get(name);
+        if (current) {
+          this.#checkpoints.invalidate(current.lifetime.signal);
+          current.checkpointRevision = undefined;
+        }
+      }
       running = true;
       try {
         return await operation(queue);
@@ -608,6 +625,7 @@ export class SessionManager {
       current.colorScheme = previous?.colorScheme;
       this.#sessions.set(session, current);
       browser.once('disconnected', () => {
+        this.#checkpoints?.invalidate(current.lifetime.signal);
         clearTimeout(current.idle);
         current.lifetime.abort();
         if (this.#sessions.get(session) === current) this.#sessions.delete(session);
@@ -755,13 +773,16 @@ export class SessionManager {
       onDispatch: () => {
         signal?.throwIfAborted();
         if (tracker.recovery && queue.closed) throw new Error('Session closed');
+        tracker.checkpointGuard?.();
         tracker.dispatched = true;
+        tracker.markDispatched?.();
       },
       onRejected: () => { tracker.dispatched = false; },
     };
     if (tracker.recovery) tracking.checkActive = () => {
       signal?.throwIfAborted();
       if (queue.closed) throw new Error('Session closed');
+      tracker.checkpointGuard?.();
     };
     try {
       validateAction(action, params);
@@ -825,7 +846,142 @@ export class SessionManager {
   reload(options) { return this.#runAction('reload', options); }
   wait(options) { return this.#runAction('wait', options); }
 
+  async #checkpointBatch(session, { steps, snapshot, timeout, options }, signal) {
+    const started = performance.now();
+    const { checkpoint, resume } = options;
+    if (options.recovery !== true || snapshot !== undefined
+      || Object.keys(options).some(key => !['recovery', 'checkpoint', 'resume'].includes(key))) {
+      throw new Error('invalid-checkpoint-options');
+    }
+    const { budgetMs, maxAttempts, ttlMs, verify } = checkpointOptions(checkpoint, steps);
+    for (const step of steps) {
+      if (['open', 'back', 'forward', 'reload'].includes(step.action) || parseRef(step.target)) {
+        throw new Error('invalid-checkpoint-options');
+      }
+      try { validateAction(step.action, { timeout, ...step }); }
+      catch { throw new Error('invalid-checkpoint-options'); }
+    }
+    const current = this.#sessions.get(session);
+    const page = current?.page();
+    if (!page) throw invalidCheckpoint();
+    if (this.#runTraces.has(session)) throw new Error('checkpoint-trace-active');
+    const owner = current.lifetime.signal;
+    const store = this.#checkpoints ??= new CheckpointStore(this.#checkpointMaxEntries);
+    const resuming = Object.hasOwn(options, 'resume');
+    const state = resuming
+      ? store.take(resume, record => record.owner === owner && record.page.deref() === page
+        && record.plan.deref() === steps && record.settings.deref() === checkpoint && record.timeout === timeout)
+      : newCheckpoint(owner, page, steps, checkpoint, started + budgetMs, timeout);
+    const initialIndex = state.next;
+    signal?.throwIfAborted();
+    const deadline = resuming ? Math.min(state.deadline, state.expires) : state.deadline;
+    const expired = new Error('checkpoint-deadline');
+    const controller = new AbortController();
+    const budgetSignal = AbortSignal.any(signal ? [signal, controller.signal] : [controller.signal]);
+    const timer = setTimeout(() => controller.abort(expired), Math.max(1, Math.ceil(deadline - performance.now()))).unref();
+    try {
+      return await this.#run(session, async queue => {
+        if (this.#runTraces.has(session)) throw new Error('checkpoint-trace-active');
+        let moved = false;
+        const navigation = frame => { if (frame === page.mainFrame()) moved = true; };
+        const checkBudget = () => {
+          signal?.throwIfAborted();
+          if (performance.now() >= deadline) throw expired;
+          budgetSignal.throwIfAborted();
+        };
+        const checkIdentity = () => {
+          checkBudget();
+          if (moved || page.isClosed() || queue.closed || owner.aborted || this.#sessions.get(session) !== current
+            || current.page() !== page || current.checkpointRevision !== state.revision) throw invalidCheckpoint();
+        };
+        if (!resuming) {
+          store.invalidate(owner);
+          current.checkpointRevision = state.revision = {};
+        }
+        checkIdentity();
+        state.attempts++;
+        page.on('framenavigated', navigation);
+        try {
+          const cdp = await current.cdp(page);
+          const readDocument = async () => {
+            checkIdentity();
+            let frame;
+            try { ({ frameTree: { frame } } = await cdp.send('Page.getFrameTree')); }
+            catch { throw invalidCheckpoint(); }
+            checkIdentity();
+            if (typeof frame.id !== 'string' || !frame.id || frame.id.length > 128
+              || typeof frame.loaderId !== 'string' || !frame.loaderId || frame.loaderId.length > 128) {
+              throw invalidCheckpoint();
+            }
+            const document = frame.id + '/' + frame.loaderId;
+            if (state.document !== undefined && document !== state.document) throw invalidCheckpoint();
+            state.document = document;
+          };
+          const preflight = async stepIndex => {
+            await readDocument();
+            if (resuming) {
+              let verified;
+              try { verified = await page.evaluate('(() => { const stepIndex = ' + stepIndex + '; return (' + verify + ') === true; })()'); }
+              catch { throw invalidCheckpoint(); }
+              if (verified !== true) throw invalidCheckpoint();
+              await readDocument();
+            }
+          };
+          await preflight(state.next);
+          const result = await runRecoveryBatch({
+            steps, signal: budgetSignal, queue, checkpoint: Object.assign(state, { preflight }),
+            validate: () => checkIdentity(),
+            dispatch: async step => {
+              const tracker = { recovery: true, checkpointGuard: checkIdentity, markDispatched: () => { state.dispatched = true; } };
+              try {
+                checkIdentity();
+                const remaining = Math.max(1, Math.floor(deadline - performance.now()));
+                const limit = (step.timeout ?? timeout) || remaining;
+                await this.#action(session, queue, step.action,
+                  { ...step, timeout: Math.min(remaining, limit) }, budgetSignal, tracker);
+              } finally {
+                state.dispatched ||= Boolean(tracker.dispatched);
+              }
+            },
+          });
+          const resultLast = result.outcomes.at(-1);
+          let last = resultLast?.outcome === 'completed' ? undefined : resultLast;
+          if (last?.reason !== 'readiness-incomplete') return checkpointResult(state, last);
+          if (state.attempts >= maxAttempts) {
+            last = { ...last, reason: 'attempt-limit' };
+            return checkpointResult(state, last);
+          }
+          checkIdentity();
+          state.expires ??= Math.min(state.deadline, performance.now() + ttlMs);
+          delete state.preflight;
+          const handle = retainCheckpoint(store, state, page, signal);
+          return checkpointResult(state, last, { status: 'paused', version: 1, workflowId: state.workflowId, handle });
+        } finally {
+          delete state.preflight;
+          page.off('framenavigated', navigation);
+        }
+      }, budgetSignal, false, true);
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      if (error === expired || controller.signal.aborted) {
+        return checkpointResult(state, state.entering
+          ? { stepIndex: state.next, outcome: 'unknown', reason: 'reconciliation-required' }
+          : { stepIndex: state.next, outcome: 'pre-dispatch', reason: 'deadline' });
+      }
+      if (error?.message === 'checkpoint-trace-active') throw new Error('checkpoint-trace-active');
+      if (state.next > initialIndex) {
+        return checkpointResult(state, { stepIndex: state.next, outcome: 'pre-dispatch', reason: 'checkpoint-invalidated' });
+      }
+      throw invalidCheckpoint();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   batch(session = 'default', { steps, snapshot, stopOnError = true, timeout, ...options } = {}, signal) {
+    if (Object.hasOwn(options, 'checkpoint') || Object.hasOwn(options, 'resume')) {
+      return this.#checkpointBatch(session, { steps, snapshot, timeout, options }, signal);
+    }
     const progress = {};
     const changes = [];
     const recovery = options.recovery === true;
