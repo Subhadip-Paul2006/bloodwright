@@ -103,6 +103,8 @@ export type BatchStep =
 
 export interface BatchOptions extends FusedSnapshotOptions {
   recovery?: false;
+  checkpoint?: never;
+  resume?: never;
   steps: readonly BatchStep[];
   stopOnError?: boolean;
   timeout?: number;
@@ -134,6 +136,8 @@ export interface BatchReadiness {
 
 export interface RecoveryBatchOptions extends Omit<BatchOptions, 'steps' | 'recovery'> {
   recovery: true;
+  checkpoint?: never;
+  resume?: never;
   steps: readonly (BatchStep & { readiness?: BatchReadiness })[];
 }
 
@@ -149,6 +153,41 @@ export interface RecoveryBatchResult extends BatchSuccess {
   results: (ActionResult & Partial<SessionPage> & Partial<Observation> & Partial<SelectResult>)[];
 }
 
+declare const checkpointHandle: unique symbol;
+export type BatchCheckpointHandle = { readonly [checkpointHandle]: true };
+
+export interface BatchCheckpointOptions {
+  /** Synchronous, read-only browser expression returning true for the supplied stepIndex. */
+  readonly verify: string;
+  /** Maximum retained age from the first pause. Defaults to 300000 ms. */
+  readonly ttlMs?: number;
+  /** Total elapsed time from the initial request, including queue time. Defaults to 60000 ms. */
+  readonly budgetMs?: number;
+  /** Total calls that can advance this checkpoint, including the initial call. Defaults to 8. */
+  readonly maxAttempts?: number;
+}
+
+type CheckpointStep<S = BatchStep> = S extends { action: 'click' | 'hover' | 'fill' | 'select' | 'type' | 'press' | 'wait' }
+  ? Omit<S, keyof FusedSnapshotOptions> & { readiness?: BatchReadiness } : never;
+
+/** Freeze the plan array, every step, each readiness object and checkpoint options before invoking. */
+export interface CheckpointBatchOptions {
+  recovery: true;
+  steps: readonly CheckpointStep[];
+  checkpoint: Readonly<BatchCheckpointOptions>;
+  resume?: BatchCheckpointHandle;
+  timeout?: number;
+  stopOnError?: boolean;
+}
+
+export interface CheckpointBatchResult {
+  stepsCompleted: number;
+  results: Extract<BatchOutcome, { outcome: 'completed' }>[];
+  outcomes: (BatchOutcome | { stepIndex: number; outcome: 'pre-dispatch'; reason: 'readiness-incomplete' | 'checkpoint-invalidated' })[];
+  outcome: ActionResult['outcome'];
+  checkpoint?: { status: 'paused'; version: 1; workflowId: string; handle: BatchCheckpointHandle };
+}
+
 export interface RunTraceSummary {
   totalEvents: number;
   actions: number;
@@ -158,7 +197,7 @@ export interface RunTraceSummary {
 }
 
 export class SessionManager {
-  constructor(options?: { profileDir?: string; maxTabs?: number; idleTimeoutMs?: number; driver?: 'direct' | 'playwright' });
+  constructor(options?: { profileDir?: string; maxTabs?: number; idleTimeoutMs?: number; checkpointMaxEntries?: number; driver?: 'direct' | 'playwright' });
   /** Launch a browser ahead of the first `open` with matching launch options. */
   warm(options?: Pick<LaunchOptions, 'engine' | 'executablePath' | 'cdpUrl' | 'headless' | 'lowMemory' | 'timeout'>): void;
   open: Mutation<OpenOptions, SessionPage, SessionPage & Observation>;
@@ -169,6 +208,7 @@ export class SessionManager {
   press: Mutation<PressOptions>;
   hover: Mutation<TargetOptions>;
   select: Mutation<FillOptions, SelectResult, SelectResult & Observation>;
+  batch(session: string | undefined, options: CheckpointBatchOptions, signal?: AbortSignal): Promise<CheckpointBatchResult>;
   batch(session: string | undefined, options: RecoveryBatchOptions, signal?: AbortSignal): Promise<RecoveryBatchResult>;
   batch(session: string | undefined, options: BatchOptions, signal?: AbortSignal): Promise<BatchResult>;
   text(options?: TimedOptions & { target?: string }): Promise<{ text: string }>;
