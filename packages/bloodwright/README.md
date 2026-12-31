@@ -62,6 +62,44 @@ The CLI (`--json`), Node and native MCP servers, and Node `SessionManager` expos
 
 Only a confirmed pre-dispatch failure is safe to retry. Never automatically repeat a completed action or one whose result was lost after dispatch. A successful browser action is not proof of a site's business result: verify a submission or payment by observing the resulting state. Batches report outcomes for the batch and each attempted step. With the optional Playwright driver, failures after delegation are conservatively uncertain because Playwright does not expose the exact command dispatch boundary.
 
+### Same-session batch checkpoints
+
+The JavaScript `SessionManager` accepts a separately enabled in-memory checkpoint on an already open Chromium page. The caller retains the frozen plan and checkpoint settings. Use an explicit synchronous, repeatable local readiness read where a temporary pre-dispatch interruption can occur.
+
+```js
+const checkpoint = Object.freeze({
+  budgetMs: 20_000,
+  maxAttempts: 4,
+  verify: 'stepIndex === 1 && document.querySelector("#name")?.value === "Example"',
+});
+const steps = Object.freeze([
+  Object.freeze({ action: 'fill', target: '#name', value: 'Example' }),
+  Object.freeze({
+    action: 'click', target: '#submit',
+    readiness: Object.freeze({
+      read: () => isLocalFixtureReady(), maxAttempts: 4, timeoutMs: 500,
+    }),
+  }),
+]);
+const options = { recovery: true, checkpoint, steps };
+const first = await manager.batch('default', options, signal);
+if (first.checkpoint) {
+  await waitForLocalFixture({ signal }); // Caller-owned and bounded.
+  const resumed = await manager.batch('default', { ...options, resume: first.checkpoint.handle }, signal);
+  // A second pause requires the new handle from resumed.checkpoint.
+}
+```
+
+The trusted `verify` expression must be synchronous, read-only and return exactly `true` for the original `stepIndex` about to resume. Use it to check the application state that makes dispatch safe. Bloodwright checks the live browser, page and main document around that observation. A remote page can still change as an action is dispatched. Use this API only with trusted automation inputs and observable postconditions.
+
+Copy neither the settings nor the steps for resume. The handle is an opaque in-process object and is consumed by one matching call. An intervening operation on the session, document replacement, browser disconnect, session close, abort or expiry invalidates a paused workflow. A cached snapshot reference cannot be used as a target. Checkpoint mode supports fill, click, hover, select, type, press and wait, with metadata-only results. Navigation steps, snapshots and active run tracing are outside this mode. It stops on an unknown or permanent failure even if `stopOnError` is false.
+
+`results` contains verified completion indices in order. `outcomes` adds the current interruption or unknown outcome. A temporary incomplete read with attempts left returns a paused handle. Completed indices are skipped during resume. Stale handles reject with `invalid-checkpoint`, and invalid configuration rejects with `invalid-checkpoint-options`. Abort rejects with the caller's reason. A deadline during an action produces an unknown outcome. Reconciliation is required for unknown outcomes.
+
+The manager retains up to 32 paused checkpoints across all sessions. `checkpointMaxEntries` can reduce that capacity to an integer from 1 through 32. At capacity the oldest paused record is evicted. A claimed record leaves the paused store before execution. Each plan is capped at 256 steps. Paused retention ends at the earlier of the original execution deadline and a finite TTL from the first pause. The TTL defaults to five minutes and can be reduced with `ttlMs`. The monotonic execution budget defaults to 60 seconds and includes time queued and paused. `maxAttempts` defaults to 8 and includes the first call. Valid ranges are 1–300000 ms for TTL, 1–60000 ms for total budget and 1–100 attempts. Resuming cannot renew these limits.
+
+Checkpoints keep only local identity and completion metadata. The caller owns the frozen inputs, and prior raw values and observations are never reconstructed. Recovery never automatically replays completed or uncertain actions. Application-level exactly-once delivery requires an application-level contract.
+
 The CLI and MCP drive the browser over direct CDP. For other Playwright selectors (`role=`, `>>`, `:has-text()`, XPath) or Playwright's actionability waits, install the optional `playwright` package and set `BLOODWRIGHT_DRIVER=playwright`. The direct driver matches CSS in the main document only, does not wait for a moving element to stop, and rejects an obscured click at once. `text=Sign in` matches case-insensitive substrings, `text="Sign in"` the exact text, and `text=/sign\s+in/i` a regular expression. The CLI daemon reads it when the daemon starts. `bloodwright mcp --warm` launches the default browser at startup, so the first `browser_open` with the same launch options does not wait for it; the browser closes with the server.
 
 ```ts
